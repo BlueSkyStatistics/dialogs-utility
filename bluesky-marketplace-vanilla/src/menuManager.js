@@ -9,7 +9,7 @@
  *
  * Dependencies are injected (so the package has no hard link to the host
  * app's source files):
- *   { mMenu, hiddenStore, getT, fs, path, dialog }
+ *   { mMenu, hiddenStore, getT }
  *
  * Data is read live from the injected `mMenu`:
  *   - sections  ← mMenu.mainMenu
@@ -17,6 +17,9 @@
  * Actions call mMenu.recreateMenuObject(), mMenu._findTabById(),
  * mMenu.injectTabButton() and persist hidden state via hiddenStore — matching
  * the behaviour of the previous React integration in init/marketplace.js.
+ *
+ * Importing a dialog file goes through the main process (customDialogs:import, assets/js/main/customDialogsHost.js):
+ * the window may not write .js files into the custom dialogs folder.
  */
 
 const templates = require('./templates');
@@ -39,6 +42,20 @@ function cssAttrEscape(value) {
     return String(value === undefined || value === null ? '' : value).replace(/(["\\])/g, '\\$1');
 }
 
+/** UI-only state, reset each time the dialog closes. */
+const freshUi = () => ({
+    activeTab: 'menus',       // 'menus' | 'custom'
+    openPopover: null,        // 'add:<itemId>' | 'more:<itemId>' | 'group:<groupId>'
+    newTabFormOpen: false,
+    newGroupFormOpen: false,
+    renameTabOpen: false,
+    renameGroupId: null,
+    menuFilter: '',
+    lastCheckedAt: null,      // Date the custom dialogs folder was last scanned
+    flash: null,              // {path, kind: 'updated' | 'imported'}: highlights a dialog row after an import/reload
+    pendingInstallItemId: null, // "+ New tab…" from a dialog's Add to menu: add the dialog to the new tab
+});
+
 class MenuManager {
     constructor(deps = {}) {
         this.configure(deps);
@@ -46,6 +63,7 @@ class MenuManager {
         // UI-only state (mirrors React useState)
         this.activeSectionId = null;
         this.openSubmenuIds = new Set();
+        this.ui = freshUi();
 
         // Cache for collectCustomMenus() to avoid repeated work. Call
         // invalidateCollectMenus() to force a refresh when underlying
@@ -65,8 +83,6 @@ class MenuManager {
             this.getT = deps.getT;
             this._t = null; // re-resolve lazily
         }
-        // if ('fs' in deps) this.fs = deps.fs;
-        // if ('path' in deps) this.path = deps.path;
         return this;
     }
 
@@ -84,9 +100,12 @@ class MenuManager {
         return (this.mMenu && this.mMenu.mainMenu) || [];
     }
 
-
     _buildContext() {
         const sections = this.getSections();
+        // Open on the first tab rather than an empty page
+        if (!sections.some((s) => s.id === this.activeSectionId)) {
+            this.activeSectionId = sections.length ? sections[0].id : null;
+        }
         return {
             sections,
             hiddenSet: this.mMenu._getHiddenSet(),
@@ -95,7 +114,8 @@ class MenuManager {
             customMenus: this.collectCustomMenus(),
             t: this.t,
             mMenu: this.mMenu,
-            manager: this
+            manager: this,
+            ui: this.ui,
         };
     }
 
@@ -112,7 +132,7 @@ class MenuManager {
             onhelp: {
                 title: 'Menu Manager',
                 r_help: '',
-                body: 'Manage menu sections, show or hide dialogs, and install, remove, or delete custom menus.',
+                body: 'Show or hide dialogs in the menus, add your own tabs and groups, and install custom dialogs.',
             },
             nav: {
                 name: 'Menu Manager',
@@ -134,7 +154,6 @@ class MenuManager {
     getBuiltinModalDescriptor() {
         return {
             id: MODAL_ID,
-            // modal: () => templates.renderModalShell(this._buildContext()),
             onshow: undefined,
             onclick: 'global.menuManager.open()'
         };
@@ -142,18 +161,32 @@ class MenuManager {
 
     // ── Rendering / lifecycle ────────────────────────────────────────────────
 
-    /** Re-render the modal body in place from the latest data. */
+    /** Re-render the modal content in place from the latest data. */
     _refresh() {
         if (!hasDom()) return;
         const body = document.getElementById(BODY_ID);
-        this._disposeTooltips();
         if (body) body.innerHTML = templates.renderBody(this._buildContext());
-        this._initializeTooltips();
+        this._afterRender();
+    }
+
+    /** Focus the field a form or pop-up asks for, and re-apply the dialog filter. */
+    _afterRender() {
+        if (!hasDom()) return;
+        const modal = document.getElementById(MODAL_ID);
+        if (!modal) return;
+        const focusTarget = modal.querySelector('[autofocus]');
+        if (focusTarget) {
+            focusTarget.focus();
+            if (typeof focusTarget.select === 'function' && focusTarget.value) focusTarget.select();
+        }
+        this._applyMenuFilter();
     }
 
     open() {
         if (!hasDom()) return undefined;
         let el = document.getElementById(MODAL_ID);
+        this.invalidateCollectMenus();
+        this.ui.lastCheckedAt = new Date();
         if (!el) {
             // Normally the host creates the modal via Menu._createBuiltinModals()
             // (see getBuiltinModalDescriptor). This is a defensive fallback for
@@ -163,73 +196,13 @@ class MenuManager {
             if ($) $(document.body).append(html);
             else document.body.insertAdjacentHTML('beforeend', html);
             el = document.getElementById(MODAL_ID);
-            this._initializeTooltips();
+            this._afterRender();
         } else {
             this._refresh();
         }
         this._bindEvents();
         this._show(el);
         return el;
-    }
-    _disposeTooltips() {
-        const $ = jq();
-        if ($ && $.fn && $.fn.tooltip) {
-            $(`#${MODAL_ID} [data-bs-toggle="tooltip"], #${MODAL_ID} [data-error-tooltip]`).tooltip('dispose');
-        } else {
-            document.querySelectorAll(`#${MODAL_ID} [data-bs-toggle="tooltip"], #${MODAL_ID} [data-error-tooltip]`).forEach((el) => {
-                bs()?.Tooltip?.getInstance(el)?.dispose();
-            });
-        }
-    }
-
-    _initializeTooltips() {
-        if (!hasDom()) return;
-        const $ = jq();
-        const regularSelector = `#${MODAL_ID} [data-bs-toggle="tooltip"]`;
-        const errorSelector = `#${MODAL_ID} [data-error-tooltip]`;
-        const errorTemplate = '<div class="tooltip menu-manager-error-tooltip" role="tooltip" style="pointer-events:auto;"><div class="arrow"></div><div class="tooltip-inner" style="max-width:26rem; text-align:left;"></div></div>';
-
-        if ($ && $.fn && $.fn.tooltip) {
-            $(regularSelector).tooltip();
-            $(errorSelector).each(function () {
-                const trigger = this;
-                $(trigger).tooltip({
-                    trigger: 'manual',
-                    html: true,
-                    sanitize: false,
-                    placement: 'top',
-                    template: errorTemplate,
-                    title: () => trigger.getAttribute('data-error-tooltip-content'),
-                }).on('click.menuManagerErrorTooltip', function (event) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    $(errorSelector).not(trigger).tooltip('hide');
-                    $(trigger).tooltip('show');
-                });
-            });
-        } else if (bs()?.Tooltip) {
-            document.querySelectorAll(regularSelector).forEach((el) => {
-                bs().Tooltip.getOrCreateInstance(el);
-            });
-            document.querySelectorAll(errorSelector).forEach((trigger) => {
-                const tooltip = bs().Tooltip.getOrCreateInstance(trigger, {
-                    trigger: 'manual',
-                    html: true,
-                    sanitize: false,
-                    placement: 'top',
-                    template: errorTemplate,
-                    title: () => trigger.getAttribute('data-error-tooltip-content'),
-                });
-                trigger.addEventListener('click', (event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    document.querySelectorAll(errorSelector).forEach((el) => {
-                        if (el !== trigger) bs().Tooltip.getInstance(el)?.hide();
-                    });
-                    tooltip.show();
-                });
-            });
-        }
     }
 
     close() {
@@ -281,73 +254,42 @@ class MenuManager {
         // Delegate on document so it survives body re-renders and recreateMenuObject.
         $(document).on('click', `#${MODAL_ID} [data-action]`, function (e) {
             e.preventDefault();
-            const el = this;
-            const action = el.getAttribute('data-action');
-            const itemId = el.getAttribute('data-item-id');
-            const sectionId = el.getAttribute('data-section-id');
-            const filePath = el.getAttribute('data-file-path');
-
-            switch (action) {
-                case 'select-section':
-                    self.selectSection(sectionId);
-                    break;
-                case 'toggle-submenu':
-                    self.toggleSubmenu(itemId);
-                    break;
-                case 'toggle-visibility':
-                    self.toggleVisibility(itemId, el.getAttribute('data-hidden') !== 'true', sectionId);
-                    break;
-                case 'remove-from-section':
-                    self.removeFromSection(sectionId, itemId);
-                    break;
-                case 'install-to-section': {
-                    const select = self._findInstallSelect(itemId);
-                    // value is "<sectionId>" or "<sectionId>::<groupId>"
-                    const [targetSectionId, targetGroupId] = String(select && select.value || '')
-                        .split(templates.INSTALL_TARGET_SEPARATOR);
-                    if (targetSectionId) self.installToSection(targetSectionId, itemId, targetGroupId);
-                    break;
-                }
-                case 'add-group': {
-                    const input = self._findInput('new-group-label', sectionId);
-                    self.addCustomGroup(sectionId, input && input.value);
-                    break;
-                }
-                case 'delete-group':
-                    self.deleteCustomGroup(sectionId, itemId);
-                    break;
-                case 'delete-custom-menu':
-                    self.deleteCustomMenu(itemId, filePath);
-                    break;
-                case 'reload-custom-menu':
-                    self.handleReloadDialog(itemId);
-                    break;
-                case 'add-tab': {
-                    const input = self._findInput('new-tab-label');
-                    self.addCustomTab(input && input.value);
-                    break;
-                }
-                case 'rename-tab': {
-                    const input = self._findInput('rename-tab-label', sectionId);
-                    self.renameCustomTab(sectionId, input && input.value);
-                    break;
-                }
-                case 'delete-tab':
-                    self.deleteCustomTab(sectionId);
-                    break;
-                default:
-                    break;
-            }
+            self._handleAction(this);
         });
         // Enter in a text field triggers its button (data-submit-action on the input).
         $(document).on('keydown', `#${MODAL_ID} input[data-submit-action]`, function (e) {
             if (e.key !== 'Enter') return;
             e.preventDefault();
             const sectionId = this.getAttribute('data-section-id');
-            const selector = `#${MODAL_ID} [data-action="${this.getAttribute('data-submit-action')}"]`
+            const selector = `#${MODAL_ID} button[data-action="${this.getAttribute('data-submit-action')}"]`
                 + (sectionId ? `[data-section-id="${cssAttrEscape(sectionId)}"]` : '');
             const button = document.querySelector(selector);
             if (button) $(button).trigger('click');
+        });
+        // Filters: the dialog filter (Menus tab) and the "Find a menu…" box in Add to menu
+        $(document).on('input', `#${MODAL_ID} input[data-role="menu-filter"]`, function () {
+            self.ui.menuFilter = this.value;
+            self._applyMenuFilter();
+        });
+        $(document).on('input', `#${MODAL_ID} input[data-role="popover-filter"]`, function () {
+            const q = this.value.trim().toLowerCase();
+            const popover = this.closest('.mm-popover');
+            if (!popover) return;
+            popover.querySelectorAll('.mm-opt[data-label]').forEach((opt) => {
+                opt.style.display = !q || opt.getAttribute('data-label').includes(q) ? '' : 'none';
+            });
+        });
+        // A click outside an open pop-up list closes it. Only the list is removed (no re-render), so the
+        // button that was clicked still receives its click.
+        $(document).on('mousedown', function (event) {
+            if (!self.ui.openPopover) return;
+            if (event.target.closest && event.target.closest('.mm-popover, [data-action="toggle-popover"]')) return;
+            self.ui.openPopover = null;
+            document.querySelectorAll(`#${MODAL_ID} .mm-popover`).forEach((p) => p.remove());
+            document.querySelectorAll(`#${MODAL_ID} [data-action="toggle-popover"]`).forEach((b) => {
+                b.classList.remove('on');
+                b.setAttribute('aria-expanded', 'false');
+            });
         });
         // Rebuild the host menu (nav) once the dialog has fully closed and
         // Bootstrap has removed its backdrop. Deferring avoids tearing down the
@@ -355,30 +297,134 @@ class MenuManager {
         $(document).on('hidden.bs.modal', `#${MODAL_ID}`, function () {
             self._onHidden();
         });
-        $(document).on('click', function (event) {
-            if (!event.target.closest(`[data-error-tooltip], .menu-manager-error-tooltip`)) {
-                $(`#${MODAL_ID} [data-error-tooltip]`).tooltip('hide');
-            }
-        });
         this._bound = true;
     }
-    handleReloadDialog(itemId) {
-        const theItem = this._findItemById(itemId);
-        if (theItem.resolvedDialog) {
-            $(`#${theItem.resolvedDialog.id}`).remove();
-            dialogCacheClear(theItem.path)
+
+    _handleAction(el) {
+        const action = el.getAttribute('data-action');
+        const itemId = el.getAttribute('data-item-id');
+        const sectionId = el.getAttribute('data-section-id');
+        const filePath = el.getAttribute('data-file-path');
+        const closesPopover = action !== 'toggle-popover';
+        if (closesPopover) this.ui.openPopover = null;
+
+        switch (action) {
+            case 'select-tab':
+                this.selectTab(el.getAttribute('data-tab'));
+                break;
+            case 'select-section':
+                this.selectSection(sectionId);
+                break;
+            case 'toggle-popover':
+                this.togglePopover(el.getAttribute('data-popover'));
+                break;
+            case 'toggle-submenu':
+                this.toggleSubmenu(itemId);
+                break;
+            case 'toggle-visibility':
+                this.toggleVisibility(itemId, el.getAttribute('data-hidden') !== 'true', sectionId);
+                break;
+            case 'remove-from-section':
+                this.removeFromSection(sectionId, itemId);
+                break;
+            case 'install-to-section': {
+                // target is "<sectionId>" or "<sectionId>::<groupId>"
+                const [targetSectionId, targetGroupId] = String(el.getAttribute('data-target') || '')
+                    .split(templates.INSTALL_TARGET_SEPARATOR);
+                if (targetSectionId) this.installToSection(targetSectionId, itemId, targetGroupId);
+                break;
+            }
+            case 'close-forms':
+                this.closeForms();
+                break;
+            case 'open-new-tab-form':
+                this._openForm({newTabFormOpen: true});
+                break;
+            case 'open-new-group-form':
+                this._openForm({newGroupFormOpen: true});
+                break;
+            case 'open-rename-tab':
+                this._openForm({renameTabOpen: true});
+                break;
+            case 'open-rename-group':
+                this._openForm({renameGroupId: itemId});
+                break;
+            case 'add-group': {
+                const input = this._findInput('new-group-label', sectionId);
+                this.addCustomGroup(sectionId, input && input.value);
+                break;
+            }
+            case 'rename-group': {
+                const input = this._findInput('rename-group-label', sectionId);
+                this.renameCustomGroup(sectionId, itemId, input && input.value);
+                break;
+            }
+            case 'delete-group':
+                this.deleteCustomGroup(sectionId, itemId);
+                break;
+            case 'delete-custom-menu':
+                this.deleteCustomMenu(itemId, filePath);
+                break;
+            case 'reload-custom-menu':
+                this.handleReloadDialog(itemId);
+                break;
+            case 'add-tab': {
+                const input = this._findInput('new-tab-label');
+                this.addCustomTab(input && input.value);
+                break;
+            }
+            case 'new-tab-from-add':
+                this.ui.activeTab = 'menus';
+                this.ui.pendingInstallItemId = itemId;
+                this._openForm({newTabFormOpen: true});
+                break;
+            case 'rename-tab': {
+                const input = this._findInput('rename-tab-label', sectionId);
+                this.renameCustomTab(sectionId, input && input.value);
+                break;
+            }
+            case 'delete-tab':
+                this.deleteCustomTab(sectionId);
+                break;
+            case 'choose-folder':
+                this.setCustomDialogsFolder();
+                break;
+            case 'open-folder':
+                this.mMenu.openUserDialogsFolder();
+                break;
+            case 'check-new':
+                this.handleRefreshClick();
+                break;
+            case 'import-dialog':
+                this.importDialog();
+                break;
+            default:
+                if (closesPopover) this._refresh();
+                break;
         }
+    }
+
+    handleReloadDialog(itemId, {flash = true} = {}) {
+        const theItem = this._findItemById(itemId);
+        if (!theItem) return;
+        if (theItem.resolvedDialog) {
+            jq() && jq()(`#${theItem.resolvedDialog.id}`).remove();
+        }
+        // Always drop the cached module, so the file is read again even if this row was never resolved here
+        if (theItem.path && typeof global.dialogCacheClear === 'function') global.dialogCacheClear(theItem.path);
         this.mMenu.setResolvedObject(theItem)
         if (theItem.sectionIds.length > 0) {
             this._markDirty();
-            // this.mMenu.initMenus()
             theItem.sectionIds.forEach((sectionId) => {
                 const dialogObj = this.mMenu._findDialogInTab(theItem.id, this.mMenu._findTabById(sectionId));
                 if (dialogObj) {
                     dialogObj.resolvedDialog = theItem.resolvedDialog;
+                    dialogObj.error = theItem.error;
+                    dialogObj._label = undefined;
                 }
             })
         }
+        if (flash) this.ui.flash = {path: theItem.path, kind: 'updated'};
         this._refresh();
     }
 
@@ -388,23 +434,76 @@ class MenuManager {
         return document.querySelector(`#${MODAL_ID} [data-role="${role}"]${sectionFilter}`);
     }
 
-    _findInstallSelect(itemId) {
-        if (!hasDom()) return null;
-        return document.querySelector(
-            `#${MODAL_ID} [data-role="install-select"][data-item-id="${cssAttrEscape(itemId)}"]`
-        );
+    /** Show or hide dialog rows in the Menus tab that match the filter text (DOM only, no re-render). */
+    _applyMenuFilter() {
+        if (!hasDom()) return;
+        const modal = document.getElementById(MODAL_ID);
+        if (!modal) return;
+        const q = String(this.ui.menuFilter || '').trim().toLowerCase();
+        let anyVisible = false;
+        modal.querySelectorAll('.mm-list > [data-filter-item]').forEach((row) => {
+            const show = !q || row.getAttribute('data-label').includes(q);
+            row.style.display = show ? '' : 'none';
+            anyVisible = anyVisible || show;
+        });
+        modal.querySelectorAll('[data-filter-group]').forEach((group) => {
+            const groupMatch = !q || group.getAttribute('data-label').includes(q);
+            let childMatch = false;
+            group.querySelectorAll('[data-filter-item]').forEach((row) => {
+                const show = groupMatch || row.getAttribute('data-label').includes(q);
+                row.style.display = show ? '' : 'none';
+                childMatch = childMatch || (!!q && row.getAttribute('data-label').includes(q));
+            });
+            group.style.display = groupMatch || childMatch ? '' : 'none';
+            // While filtering, open the groups whose dialogs match
+            const body = group.querySelector('.mm-group-body');
+            if (body) body.style.display = q && childMatch ? 'block' : '';
+            anyVisible = anyVisible || groupMatch || childMatch;
+        });
+        const empty = modal.querySelector('[data-role="filter-empty"]');
+        if (empty) empty.style.display = q && !anyVisible ? '' : 'none';
     }
 
     // ── UI-only state changes ─────────────────────────────────────────────────
 
+    selectTab(tab) {
+        this.ui.activeTab = tab === 'custom' ? 'custom' : 'menus';
+        this.ui.openPopover = null;
+        this._resetForms();
+        this._refresh();
+    }
+
     selectSection(sectionId) {
         this.activeSectionId = sectionId;
+        this._resetForms();
+        this.ui.menuFilter = '';
         this._refresh();
     }
 
     toggleSubmenu(itemId) {
         if (this.openSubmenuIds.has(itemId)) this.openSubmenuIds.delete(itemId);
         else this.openSubmenuIds.add(itemId);
+        this._refresh();
+    }
+
+    togglePopover(key) {
+        this.ui.openPopover = this.ui.openPopover === key ? null : key;
+        this._refresh();
+    }
+
+    _resetForms() {
+        Object.assign(this.ui, {newTabFormOpen: false, newGroupFormOpen: false, renameTabOpen: false, renameGroupId: null});
+    }
+
+    _openForm(state) {
+        this._resetForms();
+        Object.assign(this.ui, state);
+        this._refresh();
+    }
+
+    closeForms() {
+        this._resetForms();
+        this.ui.pendingInstallItemId = null;
         this._refresh();
     }
 
@@ -424,7 +523,7 @@ class MenuManager {
             customMenuItem.isHidden = hidden;
             customMenuItem.sectionIds.forEach((menuSectionId) => {
                 const menuItem = this.mMenu.findDialogById(itemId, menuSectionId)
-                menuItem.isHidden = hidden
+                if (menuItem) menuItem.isHidden = hidden
             })
         } else {
             const dialog = this.mMenu.findDialogById(itemId);
@@ -470,7 +569,7 @@ class MenuManager {
 
     _requireCustomFolder() {
         if (this.mMenu.customMenuStore) return true;
-        dialog.showErrorBox('Menu Manager', 'Select a custom dialogs folder first. Custom tabs are saved there.');
+        dialog.showErrorBox('Menu Manager', 'Choose a custom dialogs folder first (Custom dialogs tab). Your tabs and groups are saved there.');
         return false;
     }
 
@@ -483,14 +582,26 @@ class MenuManager {
         this.mMenu.customMenu.push({id, label, isCustomTab: true, buttons: []});
         this._saveCustomMenu();
         this.activeSectionId = id;
-        this._refresh();
+        this._resetForms();
+        // Came from a dialog's "Add to menu → + New tab…": put that dialog in the new tab
+        const pending = this.ui.pendingInstallItemId;
+        this.ui.pendingInstallItemId = null;
+        if (pending && this._findItemById(pending)) {
+            this.installToSection(id, pending);
+        } else {
+            this._refresh();
+        }
         return id;
     }
 
     renameCustomTab(sectionId, label) {
         label = String(label || '').trim();
         const tab = this.mMenu.customMenu.find(i => i.id === sectionId && i.isCustomTab);
-        if (!label || !tab || tab.label === label) return;
+        this._resetForms();
+        if (!label || !tab || tab.label === label) {
+            this._refresh();
+            return;
+        }
         tab.label = label;
         this._saveCustomMenu();
         this._refresh();
@@ -511,21 +622,51 @@ class MenuManager {
         tab.buttons.push({id, label, children: []});
         this._saveCustomMenu();
         this.openSubmenuIds.add(id);
+        this._resetForms();
         this._refresh();
         return id;
     }
 
-    /** Delete a button group created in the menu manager. Its dialogs stay in the custom dialogs folder. */
-    deleteCustomGroup(sectionId, groupId) {
+    _findCustomGroup(sectionId, groupId) {
         const tab = this.mMenu.customMenu.find(i => i.id === sectionId);
         const index = tab ? tab.buttons.findIndex(b => b.id === groupId && Array.isArray(b.children)) : -1;
-        if (index === -1) return;
-        const group = tab.buttons[index];
-        if (group.children.length > 0 && dialog.showMessageBoxSync(getCurrentWindow(), {
+        return {tab, index, group: index > -1 ? tab.buttons[index] : undefined};
+    }
+
+    renameCustomGroup(sectionId, groupId, label) {
+        label = String(label || '').trim();
+        const {group} = this._findCustomGroup(sectionId, groupId);
+        this._resetForms();
+        if (!label || !group || group.label === label) {
+            this._refresh();
+            return;
+        }
+        group.label = label;
+        this._saveCustomMenu();
+        this._refresh();
+    }
+
+    /** Delete a button group created in the menu manager. Its dialogs stay in the custom dialogs folder. */
+    deleteCustomGroup(sectionId, groupId) {
+        const {tab, index, group} = this._findCustomGroup(sectionId, groupId);
+        if (!group) {
+            console.error('MenuManager: button group not found in the custom menu', {sectionId, groupId});
+            this._refresh();
+            return;
+        }
+        const count = group.children.length;
+        if (dialog.showMessageBoxSync(getCurrentWindow(), {
             type: 'warning',
-            buttons: ['OK', 'Cancel'],
-            message: `Delete the button group "${group.label}"? Its dialogs stay in your custom dialogs folder.`,
-        }) !== 0) {
+            buttons: ['Cancel', 'Delete group'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            message: `Delete the group "${group.label}"?`,
+            detail: count > 0
+                ? `The ${count === 1 ? 'dialog' : `${count} dialogs`} in it leave this menu. Their files stay in your custom dialogs folder, so you can add them back later.`
+                : 'The group is empty.',
+        }) !== 1) {
+            this._refresh();
             return;
         }
         tab.buttons.splice(index, 1);
@@ -542,9 +683,13 @@ class MenuManager {
         const tab = customMenu[index];
         if (dialog.showMessageBoxSync(getCurrentWindow(), {
             type: 'warning',
-            buttons: ['OK', 'Cancel'],
-            message: `Delete the tab "${tab.label}"? Its dialogs stay in your custom dialogs folder.`,
-        }) !== 0) {
+            buttons: ['Cancel', 'Delete tab'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            message: `Delete the tab "${tab.label}"?`,
+            detail: 'Its dialogs leave the menu. Their files stay in your custom dialogs folder, so you can add them to another tab.',
+        }) !== 1) {
             return;
         }
         customMenu.splice(index, 1);
@@ -574,23 +719,16 @@ class MenuManager {
         this._removeDialogFromTab(this.mMenu._findTabById(sectionId), itemId)
         if (!options.skipRefresh) {
             this.mMenu.initMenus()
-            // this.mMenu.customMenu = this.mMenu._loadCustomMenu();
-
             this.invalidateCollectMenus()
             this._markDirty();
             this._refresh();
         }
-        // todo: remove item from main menu
     }
 
     _injectCustomButton(tabId, buttonConfig, groupId = undefined) {
-        // const tab = this.mMenu._findTabById(tabId);
         const customMenuStore = this.mMenu.customMenuStore
-        // const currentCustomMenu = customMenuStore?.get('menu', [])
         const currentCustomMenu = this.mMenu.customMenu
         const customTabIndex = currentCustomMenu.findIndex(i => i.id === tabId)
-        // const {id, path, _relativePath, resolvedDialog, isCustom} = buttonConfig
-        // const buttonStoreConfig = {id, path, _relativePath, resolvedDialog, isCustom}
         if (groupId) {
             const group = customTabIndex > -1 && currentCustomMenu[customTabIndex].buttons
                 .find(btn => btn.id === groupId && Array.isArray(btn.children));
@@ -619,42 +757,46 @@ class MenuManager {
         customMenuStore.set('menu', newMenu);
 
         this.mMenu.initMenus()
-        this._refresh();
-        // this.mMenu.injectTabButton(tabId, buttonConfig);
-
         // Underlying custom-menu data changed — invalidate cache so
         // subsequent calls to collectCustomMenus() return fresh data.
         this.invalidateCollectMenus();
-
     }
 
     installToSection(sectionId, itemId, groupId = undefined) {
-        const item = this._findItemById(itemId); //todo: do something if this item is not found
+        const item = this._findItemById(itemId);
         if (item) {
+            if (!this._requireCustomFolder()) return;
             this._injectCustomButton(sectionId, item, groupId)
             this._markDirty();
             this._refresh();
         } else {
-            console.error('For some reason item not found. Investigate it', {sectionId, itemId})
+            console.error('MenuManager: custom dialog not found', {sectionId, itemId})
+            this._refresh();
         }
     }
 
     deleteCustomMenu(itemId, filePath) {
         if (dialog.showMessageBoxSync(getCurrentWindow(), {
             type: "warning",
-            buttons: ["OK", "Cancel"],
-            message: `Are you sure you want to delete the source file [${filePath}]?`,
-        }) !== 0) { //(responseObj.response
+            buttons: ["Cancel", "Delete file"],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            message: `Delete ${path.basename(filePath || '')}?`,
+            detail: `The file is deleted from your custom dialogs folder and the dialog leaves every menu it is in.\n\n${filePath}`,
+        }) !== 1) {
+            this._refresh();
             return
         }
 
         try {
             fs.unlinkSync(filePath);
             const theItem = this._findItemById(itemId);
-            theItem.sectionIds.forEach((sectionId) => {
-                this.removeFromSection(sectionId, itemId, {skipRefresh: true});
-            })
-            // this.mMenu.customMenu = this.mMenu._loadCustomMenu();
+            if (theItem) {
+                theItem.sectionIds.forEach((sectionId) => {
+                    this.removeFromSection(sectionId, itemId, {skipRefresh: true});
+                })
+            }
             this.mMenu.initMenus()
             // Cache invalidation: we've removed items from the sections.
             this.invalidateCollectMenus();
@@ -662,6 +804,45 @@ class MenuManager {
             this._refresh();
         } catch (err) {
             console.error('deleteCustomMenu unlink failed', err);
+            dialog.showErrorBox('Menu Manager', `Couldn't delete ${filePath}: ${err.message}`);
+        }
+    }
+
+    /**
+     * Import a dialog file: main shows the file picker, asks Cancel/Replace when the file is already in the
+     * folder and copies it there (with a same-name .svg icon). A replaced (or re-picked) dialog is reloaded
+     * automatically; a new one is shown as "Imported just now", ready to be added to a menu.
+     */
+    async importDialog() {
+        let result;
+        try {
+            const ipc = global.requireFromRoot('assets/js/utils/ipcCompat').getIpcRenderer();
+            result = await ipc.invoke('customDialogs:import');
+        } catch (err) {
+            console.error('MenuManager: import failed', err);
+            dialog.showErrorBox('Import custom dialog', `The dialog couldn't be imported: ${err.message}`);
+            return;
+        }
+        if (!result || result.canceled) return;
+        if (result.noFolder) {
+            dialog.showErrorBox('Import custom dialog', 'Choose a custom dialogs folder first.');
+            return;
+        }
+
+        this.invalidateCollectMenus();
+        this.ui.lastCheckedAt = new Date();
+        const item = this.collectCustomMenus().find(i => templates.samePath(i.path, result.path));
+        if (!item) {
+            this._refresh();
+            return;
+        }
+        if (result.replaced || result.sameFile) {
+            this.handleReloadDialog(item.id);
+        } else {
+            // Resolve it now, so a dialog that fails to load shows its error straight away
+            this.handleReloadDialog(item.id, {flash: false});
+            this.ui.flash = {path: item.path, kind: 'imported'};
+            this._refresh();
         }
     }
 
@@ -679,6 +860,7 @@ class MenuManager {
     _onHidden() {
         this.activeSectionId = null;
         this.openSubmenuIds.clear();
+        this.ui = freshUi();
         if (this._dirty) {
             this._dirty = false;
             this._recreateMenu();
@@ -708,8 +890,6 @@ class MenuManager {
         return g;
     }
 
-
-    
     /**
      * Collect custom menus and cache the result for subsequent calls.
      * If you need fresh data, call `invalidateCollectMenus()` before calling
@@ -731,9 +911,6 @@ class MenuManager {
             return {...f, ...installedItem?.item, sectionIds: installedItem?.sectionIds || []}
         })
 
-        // Cache the computed result. If callers may mutate the returned
-        // objects, consider returning copies or ensure callers call the
-        // invalidator after making changes.
         this._collectCustomMenusCache = result;
         return result
     }
@@ -742,7 +919,6 @@ class MenuManager {
     invalidateCollectMenus() {
         this._collectCustomMenusCache = null;
     }
-
 
     scanCustomDialogFiles() {
         const mPlaceDir = this.mMenu.mPlaceDir
@@ -777,7 +953,7 @@ class MenuManager {
             const selectedFolders = dialog.showOpenDialogSync(
                 getCurrentWindow(),
                 {
-                    title: 'Select path for market dialogs',
+                    title: 'Choose your custom dialogs folder',
                     defaultPath: this.mMenu.mPlaceDir || sessionStore.get("HomeDir"),
                     properties: ['openDirectory', 'createDirectory', 'treatPackageAsDirectory', 'dontAddToRecent'],
                 });
@@ -787,7 +963,6 @@ class MenuManager {
         if (!folderPath) return;
 
         try {
-            // const marketPath = path.join(folderPath, 'dialogs.json');
             this.mMenu.mPlaceDir = folderPath
             // Invalidate cached custom-menus since the folder changed.
             this.invalidateCollectMenus();
@@ -802,14 +977,18 @@ class MenuManager {
             }
             // Load the new folder's custom menu now, so tabs/groups added next build on it
             this.mMenu.initMenus()
+            this.ui.lastCheckedAt = new Date();
+            this.ui.activeTab = 'custom';
             this._refresh();
         } catch (error) {
             console.error('Error creating file marketplace:', error);
         }
     }
 
+    /** "Check for new dialogs": scan the custom dialogs folder again. */
     handleRefreshClick = () => {
         this.invalidateCollectMenus();
+        this.ui.lastCheckedAt = new Date();
         this._refresh();
     }
 }
